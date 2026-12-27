@@ -1,0 +1,22 @@
+using UnityEngine;
+using VRC.SDK3.ClientSim;
+
+public sealed class DesktopPickupDropObserver : MonoBehaviour, IClientSimPickupHandler
+{
+    public int Drops { get; private set; }
+    public Quaternion BodyRotation { get; private set; }
+    public Quaternion TransformRotation { get; private set; }
+    public Vector3 BodyPosition { get; private set; }
+    public Vector3 TransformPosition { get; private set; }
+    public void OnPickup() {}
+    public void OnDrop()
+    {
+        Drops++;
+        BodyRotation=GetComponent<Rigidbody>().rotation;
+        TransformRotation=transform.rotation;
+        BodyPosition=GetComponent<Rigidbody>().position;
+        TransformPosition=transform.position;
+    }
+    public void OnPickupUseDown() {}
+    public void OnPickupUseUp() {}
+}

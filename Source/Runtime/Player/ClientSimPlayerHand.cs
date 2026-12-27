@@ -62,7 +62,8 @@ namespace VRC.SDK3.ClientSim
         
         // Used for determining pickup throw
         private Vector3 _previousHandPosition;
-        private Vector3 _previousHandRotation;
+        private Quaternion _previousHandRotation;
+        private bool _desktopMouseReleased;
         
         // Check if the use input is down (true) or up (false)
         private bool _useInputHeldDown;
@@ -80,6 +81,8 @@ namespace VRC.SDK3.ClientSim
             IClientSimPlayerApiProvider player, 
             IClientSimPlayerPickupData pickupData)
         {
+            if (_input != null) Dispose();
+            _desktopMouseReleased = false;
             _eventDispatcher = eventDispatcher;
             _input = input;
             _trackingProvider = trackingProvider;
@@ -95,7 +98,15 @@ namespace VRC.SDK3.ClientSim
             // Input will be null with incorrect Unity input project settings.
             _input?.SubscribeGrab(GrabInput);
             _input?.SubscribeUse(UseInput);
-            _input?.SubscribeDrop(DropInput);
+            if (_input is ClientSimInputBase inputBase)
+                inputBase.SubscribeDropGesture(DropInputWithGesture);
+            else
+                _input?.SubscribeDrop(DropInput);
+            if (handType == HandType.RIGHT && _input is ClientSimInputActionBased actionInput)
+            {
+                actionInput.SetDesktopPickupMouseRotationEligibility(CanRotateDesktopPickupWithMouse);
+                _eventDispatcher?.Subscribe<ClientSimMouseReleasedEvent>(MouseReleased);
+            }
         }
 
         private void OnDestroy()
@@ -108,7 +119,29 @@ namespace VRC.SDK3.ClientSim
             // Unsubscribe
             _input?.UnsubscribeGrab(GrabInput);
             _input?.UnsubscribeUse(UseInput);
-            _input?.UnsubscribeDrop(DropInput);
+            if (_input is ClientSimInputBase inputBase)
+                inputBase.UnsubscribeDropGesture(DropInputWithGesture);
+            else
+                _input?.UnsubscribeDrop(DropInput);
+            if (handType == HandType.RIGHT && _input is ClientSimInputActionBased actionInput)
+            {
+                actionInput.ClearDesktopPickupMouseRotationEligibility(CanRotateDesktopPickupWithMouse);
+                _eventDispatcher?.Unsubscribe<ClientSimMouseReleasedEvent>(MouseReleased);
+            }
+        }
+
+        private void MouseReleased(ClientSimMouseReleasedEvent mouseEvent)
+        {
+            _desktopMouseReleased = mouseEvent.isReleased;
+            if (_desktopMouseReleased && _input is ClientSimInputActionBased actionInput)
+                actionInput.ResetDesktopPickupGesture();
+        }
+
+        private bool CanRotateDesktopPickupWithMouse()
+        {
+            // IsHolding is false immediately after a drop, not just on the next Update.
+            return this != null && isActiveAndEnabled && !_desktopMouseReleased && _trackingProvider != null
+                && !_trackingProvider.IsVR() && IsHolding() && _heldPickupable.AllowManipulation();
         }
 
         private void Update()
@@ -127,7 +160,7 @@ namespace VRC.SDK3.ClientSim
             UpdatePosition();
 
             _previousHandPosition = handTransform.position;
-            _previousHandRotation = handTransform.rotation.eulerAngles;
+            _previousHandRotation = handTransform.rotation;
         }
 
 
@@ -153,6 +186,8 @@ namespace VRC.SDK3.ClientSim
                 // If releasing grab input and holding a pickup that is not auto hold, drop the pickup.
                 if (IsHolding() && !ShouldAutoHoldPickupable(_heldPickupable))
                 {
+                    if (handType == HandType.RIGHT && _input is ClientSimInputActionBased actionInput)
+                        ApplyPendingMouseRotationBeforeDrop(actionInput.GetDesktopPickupMouseRotationBeforeGrabRelease());
                     ForceDrop(_heldPickupable);
                 }
             }
@@ -178,6 +213,11 @@ namespace VRC.SDK3.ClientSim
         
         private void DropInput(bool value, HandType hand)
         {
+            DropInputWithGesture(value, hand, default);
+        }
+
+        private void DropInputWithGesture(bool value, HandType hand, ClientSimDropGesture gesture)
+        {
             if (hand != handType)
             {
                 return;
@@ -196,7 +236,11 @@ namespace VRC.SDK3.ClientSim
             }
             else
             {
-                Drop(_heldPickupable, Time.time - _dropActionStartTime);
+                float throwDuration = gesture.IsDesktopMouse && _trackingProvider != null && !_trackingProvider.IsVR()
+                    ? gesture.ChargeSeconds : Time.time - _dropActionStartTime;
+                if (gesture.IsPhysicalMouseRelease && handType == HandType.RIGHT && _input is ClientSimInputActionBased actionInput)
+                    ApplyPendingMouseRotationBeforeDrop(actionInput.GetDesktopPickupMouseRotation());
+                Drop(_heldPickupable, throwDuration);
             }
         }
 
@@ -243,6 +287,8 @@ namespace VRC.SDK3.ClientSim
             handTransform.localPosition = Vector3.zero;
             handTransform.localRotation = Quaternion.identity;
 
+            if (handType == HandType.RIGHT && _input is ClientSimInputActionBased actionInput)
+                actionInput.ResetDesktopPickupGesture();
             _heldPickupable = pickupable;
             _heldPickupTransform = pickupable.GetTransform();
             _heldPickupGameObject = pickupable.GetGameObject();
@@ -307,6 +353,8 @@ namespace VRC.SDK3.ClientSim
             // Move hand and pickup to the same location
             handTransform.position = _heldPickupTransform.position = position;
             handTransform.rotation = _heldPickupTransform.rotation = rotation;
+            _previousHandPosition = handTransform.position;
+            _previousHandRotation = handTransform.rotation;
             
             // Link with hand rigidbody
             _heldPickupJoint = handTransform.gameObject.AddComponent<FixedJoint>();
@@ -372,7 +420,7 @@ namespace VRC.SDK3.ClientSim
             if (Time.deltaTime > 0)
             {
                 _heldPickupRigidbody.velocity = (handTransform.position - _previousHandPosition) * (0.5f / Time.deltaTime);
-                _heldPickupRigidbody.angularVelocity = (handTransform.rotation.eulerAngles - _previousHandRotation);
+                _heldPickupRigidbody.angularVelocity = CalculateAngularVelocity(handTransform.rotation, _previousHandRotation, Time.deltaTime);
             }
             
             
@@ -406,6 +454,8 @@ namespace VRC.SDK3.ClientSim
                 pickupHandler.OnDrop();
             }
             
+            if (handType == HandType.RIGHT && _input is ClientSimInputActionBased actionInput)
+                actionInput.ResetDesktopPickupGesture();
             _heldPickupable = null;
             _heldPickupTransform = null;
             _heldPickupGameObject = null;
@@ -419,6 +469,18 @@ namespace VRC.SDK3.ClientSim
             
             handTransform.localPosition = Vector3.zero;
             handTransform.localRotation = Quaternion.identity;
+        }
+
+        internal static Vector3 CalculateAngularVelocity(Quaternion current, Quaternion previous, float deltaTime)
+        {
+            if (deltaTime <= 0f || float.IsNaN(deltaTime) || float.IsInfinity(deltaTime))
+                return Vector3.zero;
+            Quaternion delta = current * Quaternion.Inverse(previous);
+            delta.ToAngleAxis(out float angle, out Vector3 axis);
+            if (angle > 180f) angle -= 360f;
+            if (Mathf.Abs(angle) < 0.0001f || float.IsNaN(angle) || float.IsInfinity(angle)
+                || float.IsNaN(axis.sqrMagnitude) || float.IsInfinity(axis.sqrMagnitude)) return Vector3.zero;
+            return axis * (angle * Mathf.Deg2Rad / deltaTime);
         }
 
         private bool HeldLongEnoughForUseEvents()
@@ -520,6 +582,14 @@ namespace VRC.SDK3.ClientSim
                 handTransform.Rotate(angles, DESKTOP_ROTATION_MULTIPLIER,Space.World);
             }
 
+            // Middle mouse drag uses the same desktop-view axis basis as I/K and J/L.
+            // The magnitude is already degrees, so do not normalize away the mouse movement.
+            if (_input is ClientSimInputActionBased actionInput)
+            {
+                Vector2 mouseDegrees = actionInput.GetDesktopPickupMouseRotation();
+                ApplyMouseRotation(mouseDegrees);
+            }
+
             // Move pickup forward and back.
             float manipulateForwardBack = _input.GetPickupManipulateDistance();
             if (!Mathf.Approximately(manipulateForwardBack, 0))
@@ -532,6 +602,41 @@ namespace VRC.SDK3.ClientSim
             }
         }
         
+        private void ApplyMouseRotation(Vector2 mouseDegrees)
+        {
+            var mouseAngles = new Vector3(mouseDegrees.x, mouseDegrees.y, 0f);
+            if (mouseAngles.sqrMagnitude <= 0f) return;
+            Vector3 axis = transform.rotation * _desktopManipulationRotation * mouseAngles;
+            handTransform.Rotate(axis, mouseAngles.magnitude, Space.World);
+        }
+
+        private void ApplyPendingMouseRotationBeforeDrop(Vector2 mouseDegrees)
+        {
+            if (mouseDegrees.sqrMagnitude <= 0f || !CanRotateDesktopPickupWithMouse()) return;
+            Quaternion previous = handTransform.rotation;
+            ApplyMouseRotation(mouseDegrees);
+            if (_heldPickupRigidbody.isKinematic)
+            {
+                // UpdatePosition may have already updated the Transform several
+                // times without a physics sync. The hand is authoritative for
+                // kinematic held objects; do not build on a stale Rigidbody pose.
+                Vector3 position = handTransform.position;
+                Quaternion orientation = handTransform.rotation;
+                _heldPickupRigidbody.position = position;
+                _heldPickupRigidbody.rotation = orientation;
+                _heldPickupTransform.SetPositionAndRotation(position, orientation);
+                return;
+            }
+
+            // No physics step runs between this input callback and OnDrop. Apply
+            // the same rotation delta directly to the held body, retaining its
+            // existing position/physics lag rather than teleporting it to the hand.
+            Quaternion delta = handTransform.rotation * Quaternion.Inverse(previous);
+            Quaternion rotation = delta * _heldPickupRigidbody.rotation;
+            _heldPickupRigidbody.rotation = rotation;
+            _heldPickupTransform.rotation = rotation;
+        }
+
         public void UpdatePosition(bool force = false)
         {
             if ((_heldPickupRigidbody != null && _heldPickupRigidbody.isKinematic) || force)

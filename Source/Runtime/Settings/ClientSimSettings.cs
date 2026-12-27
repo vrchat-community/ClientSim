@@ -114,6 +114,8 @@ namespace VRC.SDK3.ClientSim
         public bool showDesktopReticle = true;
         public bool showTooltips = true;
         public bool invertMouseLook = false;
+        // Current layout for new settings; legacy JSON is migrated below.
+        public bool desktopDirectArmControlLayout = true;
         public float playerStartHeight = ClientSimTrackingProviderBase.AVATAR_HEIGHT; // Default avatar height is 1.9 units tall
         
         public string currentLanguage = "en";
@@ -123,11 +125,21 @@ namespace VRC.SDK3.ClientSim
 #if UNITY_EDITOR
         private static ClientSimSettings LoadSettings()
         {
-            ClientSimSettings settings = new ClientSimSettings();
+            return FromSavedJson(EditorPrefs.HasKey(SETTINGS_PREFS_STRING)
+                ? EditorPrefs.GetString(SETTINGS_PREFS_STRING)
+                : null);
+        }
 
-            string data = EditorPrefs.GetString(SETTINGS_PREFS_STRING, JsonUtility.ToJson(settings, false));
-
-            JsonUtility.FromJsonOverwrite(data, settings);
+        internal static ClientSimSettings FromSavedJson(string data)
+        {
+            var settings = new ClientSimSettings();
+            if (!string.IsNullOrEmpty(data))
+            {
+                // Existing JSON without this field keeps the legacy layout.
+                // Explicitly saved true or false overrides this migration.
+                settings.desktopDirectArmControlLayout = false;
+                JsonUtility.FromJsonOverwrite(data, settings);
+            }
             return settings;
         }
 
