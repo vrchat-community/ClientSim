@@ -33,7 +33,7 @@ namespace VRC.SDK3.ClientSim
         public void Initialize(ClientSimSettings settings)
         {
 #if ENABLE_INPUT_SYSTEM
-            _input = new ClientSimInputActionBased(_playerInput.actions, settings);
+            _input = new ClientSimInputActionBased(_playerInput.actions, settings, _playerInput, ClientSimInputActionBased.DefaultDesktopPointerInputAllowed);
 #endif
         }
 

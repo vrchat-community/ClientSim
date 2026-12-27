@@ -180,6 +180,46 @@
                     "expectedControlType": "Axis",
                     "processors": "",
                     "interactions": ""
+                },
+                {
+                    "name": "LookMouseHorizontal",
+                    "type": "Value",
+                    "id": "c9f793d0-973d-4de5-ad5f-192a93d6b9c5",
+                    "expectedControlType": "Axis",
+                    "processors": "",
+                    "interactions": ""
+                },
+                {
+                    "name": "LookMouseVertical",
+                    "type": "Value",
+                    "id": "7e3ffeb5-d424-453f-9bbc-17f7c2013a38",
+                    "expectedControlType": "Axis",
+                    "processors": "",
+                    "interactions": ""
+                },
+                {
+                    "name": "PickupMouseRotateButton",
+                    "type": "Button",
+                    "id": "417308ed-f0db-434d-8ce6-2f5e67c5304f",
+                    "expectedControlType": "Button",
+                    "processors": "",
+                    "interactions": ""
+                },
+                {
+                    "name": "PickupMouseRotateModifier",
+                    "type": "Button",
+                    "id": "ba330e11-a68b-4895-8225-409ccf3d1e39",
+                    "expectedControlType": "Button",
+                    "processors": "",
+                    "interactions": ""
+                },
+                {
+                    "name": "PickupThrowModifier",
+                    "type": "Button",
+                    "id": "c667cc10-4921-4866-a632-656f8a22b414",
+                    "expectedControlType": "Button",
+                    "processors": "",
+                    "interactions": ""
                 }
             ],
             "bindings": [
@@ -344,7 +384,7 @@
                     "interactions": "",
                     "processors": "Scale(factor=0.1)",
                     "groups": "KeyboardMouse",
-                    "action": "LookVertical",
+                    "action": "LookMouseVertical",
                     "isComposite": false,
                     "isPartOfComposite": false
                 },
@@ -366,7 +406,7 @@
                     "interactions": "",
                     "processors": "Scale(factor=0.1)",
                     "groups": "KeyboardMouse",
-                    "action": "LookHorizontal",
+                    "action": "LookMouseHorizontal",
                     "isComposite": false,
                     "isPartOfComposite": false
                 },
@@ -886,6 +926,50 @@
                     "action": "PickupManipulateForwardBack",
                     "isComposite": false,
                     "isPartOfComposite": true
+                },
+                {
+                    "name": "",
+                    "id": "5c68b3b7-6c5a-460e-a143-97b36bb09c0b",
+                    "path": "<Mouse>/middleButton",
+                    "interactions": "",
+                    "processors": "",
+                    "groups": "KeyboardMouse",
+                    "action": "PickupMouseRotateButton",
+                    "isComposite": false,
+                    "isPartOfComposite": false
+                },
+                {
+                    "name": "",
+                    "id": "41726e2d-2066-4abb-ae7e-46be6713951c",
+                    "path": "<Keyboard>/leftAlt",
+                    "interactions": "",
+                    "processors": "",
+                    "groups": "KeyboardMouse",
+                    "action": "PickupMouseRotateModifier",
+                    "isComposite": false,
+                    "isPartOfComposite": false
+                },
+                {
+                    "name": "",
+                    "id": "ac05407d-12d9-4a78-9580-958dbc236c31",
+                    "path": "<Keyboard>/rightAlt",
+                    "interactions": "",
+                    "processors": "",
+                    "groups": "KeyboardMouse",
+                    "action": "PickupMouseRotateModifier",
+                    "isComposite": false,
+                    "isPartOfComposite": false
+                },
+                {
+                    "name": "",
+                    "id": "4e39220c-e670-4acf-a4cb-c078fa308bdd",
+                    "path": "<Keyboard>/f",
+                    "interactions": "",
+                    "processors": "",
+                    "groups": "KeyboardMouse",
+                    "action": "PickupThrowModifier",
+                    "isComposite": false,
+                    "isPartOfComposite": false
                 }
             ]
         }

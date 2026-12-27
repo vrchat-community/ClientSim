@@ -29,6 +29,8 @@ namespace VRC.SDK3.ClientSim.Editor
         private readonly GUIContent _showDesktopReticleGuiContent = new GUIContent("Show Desktop Reticle", "Show or hide the center Desktop reticle image.");
         private readonly GUIContent _showTooltipsGuiContent = new GUIContent("Show Tooltips", "If enabled, hovering over an interactable object or pickup will display a tooltip above the object.");
         private readonly GUIContent _invertMouseLookGuiContent = new GUIContent("Invert Mouse Look", "If enabled, moving the mouse up or down will invert the direction the player will look up and down.");
+        private static readonly GUIContent _desktopDirectArmControlLayoutGuiContent =
+            new GUIContent("Alt + Middle Drag Pickup Rotation", "Uses Alt + middle drag for pickup rotation. Plain middle drag is reserved for Direct Arm Control input; avatar-arm simulation is not implemented. Disable for legacy middle-drag pickup rotation.");
         private int selectedLanguageIndex;
         
         // Player settings
@@ -383,6 +385,9 @@ namespace VRC.SDK3.ClientSim.Editor
                 _settings.showDesktopReticle = EditorGUILayout.Toggle(_showDesktopReticleGuiContent, _settings.showDesktopReticle);
                 _settings.showTooltips = EditorGUILayout.Toggle(_showTooltipsGuiContent, _settings.showTooltips);
                 _settings.invertMouseLook = EditorGUILayout.Toggle(_invertMouseLookGuiContent, _settings.invertMouseLook);
+                EditorGUI.BeginDisabledGroup(Application.isPlaying);
+                _settings.desktopDirectArmControlLayout = EditorGUILayout.Toggle(_desktopDirectArmControlLayoutGuiContent, _settings.desktopDirectArmControlLayout);
+                EditorGUI.EndDisabledGroup();
 
                 EditorGUI.EndDisabledGroup();
 

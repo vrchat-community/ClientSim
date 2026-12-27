@@ -1,0 +1,382 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.LowLevel;
+using UnityEngine.InputSystem.Users;
+using UnityEngine.EventSystems;
+using UnityEngine.UI;
+using VRC.SDK3.ClientSim;
+using VRC.Udon.Common;
+
+public static class DesktopPickupInputRegression
+{
+    private static int checks;
+    private static readonly BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+    private static void Check(bool value, string name)
+    {
+        if (!value) throw new Exception(name);
+        checks++;
+        Debug.Log("PICKUP_R2 PASS: " + name);
+    }
+    private static void Near(float actual,float expected,string name,float epsilon=.005f) =>
+        Check(Mathf.Abs(actual-expected)<epsilon,name+" actual="+actual+" expected="+expected);
+
+    public static void Run()
+    {
+        object fixture=null; Type fixtureType=null;
+        InputActionAsset actions=null; ClientSimInputActionBased input=null;
+        int exit=1;
+        try
+        {
+            fixtureType=Assembly.Load("Unity.InputSystem.TestFramework").GetType("UnityEngine.InputSystem.InputTestFixture",true);
+            fixture=Activator.CreateInstance(fixtureType);
+            fixtureType.GetMethod("Setup").Invoke(fixture,null);
+            var now=fixtureType.GetProperty("currentTime",BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic);
+            var mouse=InputSystem.AddDevice<Mouse>();
+            var otherMouse=InputSystem.AddDevice<Mouse>();
+            var keyboard=InputSystem.AddDevice<Keyboard>();
+            var pad=InputSystem.AddDevice<Gamepad>();
+            actions=InputActionAsset.FromJson(File.ReadAllText("Packages/com.vrchat.worlds/Integrations/ClientSim/Runtime/Input/ClientSimInputMapping.inputactions"));
+            // Explicit device restriction is the same InputActionAsset mechanism
+            // PlayerInput uses to bind only its InputUser's paired devices.
+            actions.devices=new InputDevice[]{mouse,keyboard,pad};
+            bool eligible=true,focus=true;
+            var ctor=typeof(ClientSimInputActionBased).GetConstructors(Hidden).Single(c=>c.GetParameters().Length==4);
+            var settings=new ClientSimSettings{desktopDirectArmControlLayout=false};
+            var load=typeof(ClientSimSettings).GetMethod("FromSavedJson",BindingFlags.Static|BindingFlags.NonPublic);
+            ClientSimSettings FromJson(string json)=>(ClientSimSettings)load.Invoke(null,new object[]{json});
+            Check(FromJson(null).desktopDirectArmControlLayout,"R6 new install defaults to current layout");
+            Check(!FromJson("{\"showDesktopReticle\":false}").desktopDirectArmControlLayout,"R6 legacy settings migrate to legacy layout");
+            Check(!FromJson(JsonUtility.ToJson(settings)).desktopDirectArmControlLayout,"R6 persisted false roundtrips");
+            Check(FromJson(JsonUtility.ToJson(new ClientSimSettings())).desktopDirectArmControlLayout,"R6 persisted true roundtrips");
+            input=(ClientSimInputActionBased)ctor.Invoke(new object[]{actions,settings,null,new Func<bool>(()=>focus)});
+            var set=typeof(ClientSimInputActionBased).GetMethod("SetDesktopPickupMouseRotationEligibility",Hidden);
+            var clear=typeof(ClientSimInputActionBased).GetMethod("ClearDesktopPickupMouseRotationEligibility",Hidden);
+            var consume=typeof(ClientSimInputActionBased).GetMethod("GetDesktopPickupMouseRotation",Hidden);
+            var reset=typeof(ClientSimInputActionBased).GetMethod("ResetDesktopPickupGesture",Hidden);
+            Func<bool> elig=()=>eligible;
+            set.Invoke(input,new object[]{elig});
+            actions.Enable();
+            double t=10;
+            void Advance(double offset=0.01){t+=offset;now.SetValue(fixture,t);}
+            void MouseEvent(Mouse m,ushort buttons,float x=0,float y=0,float scroll=0,double offset=.01)
+            {
+                Advance(offset);
+                InputSystem.QueueStateEvent(m,new MouseState{buttons=buttons,delta=new Vector2(x,y),scroll=new Vector2(0,scroll)},t);
+            }
+            void KeyEvent(bool f,double offset=.01)
+            {
+                Advance(offset);
+                InputSystem.QueueStateEvent(keyboard,f?new KeyboardState(Key.F):new KeyboardState(),t);
+            }
+            void Tick(){InputSystem.Update();}
+            Vector2 Consume()=> (Vector2)consume.Invoke(input,null);
+            MouseEvent(mouse,0);Tick();
+            // Six separate real events in one update: pre-press motion, press, held
+            // motion, release, post-release motion. Delta must not use final state.
+            MouseEvent(mouse,0,10,4);
+            MouseEvent(mouse,4);
+            MouseEvent(mouse,4,20,-10);
+            MouseEvent(mouse,0);
+            MouseEvent(mouse,0,30,6);
+            Tick();
+            Near(input.GetLookHorizontal(),4,"same-update pre/post X camera split");
+            Near(input.GetLookVertical(),1,"same-update pre/post Y camera split");
+            Vector2 a=Consume();
+            Near(a.x,2,"same-update held pitch");
+            Near(a.y,-4,"same-update held yaw");
+            Near(Consume().sqrMagnitude,0,"physical mouse delta consumed once");
+            Near(input.GetLookHorizontal(),4,"consuming object motion does not consume camera");
+            MouseEvent(mouse,0,10,0);
+            MouseEvent(mouse,4,-10,0);
+            MouseEvent(mouse,0);
+            Tick();
+            Near(input.GetLookHorizontal(),1,"opposite deltas cancel raw total but camera persists");
+            Near(Consume().y,2,"opposite deltas preserve held yaw");
+            MouseEvent(mouse,4,10,20);Tick();
+            MouseEvent(mouse,4,10,-10);Tick();
+            a=Consume();Near(a.x,-2,"two input updates accumulate pitch once");Near(a.y,-4,"two input updates accumulate yaw once");
+            Near(Consume().sqrMagnitude,0,"no stale pickup delta");
+            // 2nd mouse is unpaired and must neither rotate nor affect paired look.
+            MouseEvent(otherMouse,4,100,100);Tick();
+            Near(Consume().sqrMagnitude,0,"unpaired mouse cannot rotate");
+            // A real gamepad right stick continues looking while the paired mouse drag is active.
+            Advance();
+            InputSystem.QueueStateEvent(pad,new GamepadState{rightStick=new Vector2(.8f,0)},t);
+            MouseEvent(mouse,4,40,0);Tick();
+            Check(input.GetLookHorizontal()>.3f,"gamepad look survives mouse drag");
+            Near(Consume().y,-8,"paired mouse still rotates object while gamepad looks");
+            Advance();InputSystem.QueueStateEvent(pad,new GamepadState(),t);Tick();
+            // Focus/eligibility changes while the button is held.
+            focus=false;MouseEvent(mouse,4,10,0);Tick();
+            Near(Consume().sqrMagnitude,0,"focus loss blocks drag");
+            Near(input.GetLookHorizontal(),1,"focus loss preserves ordinary action read");
+            focus=true;MouseEvent(mouse,4,10,0);Tick();focus=false;
+            Near(Consume().sqrMagnitude,0,"focus loss before consume discards motion");
+            focus=true;eligible=false;MouseEvent(mouse,4,10,0);Tick();
+            Near(Consume().sqrMagnitude,0,"no eligible pickup does not drag");
+            eligible=true;MouseEvent(mouse,4,10,0);Tick();
+            reset.Invoke(input,null);
+            Near(Consume().sqrMagnitude,0,"drop/new pickup clears pending motion");
+            MouseEvent(mouse,4,10,0);Tick();
+            clear.Invoke(input,new object[]{elig});
+            Near(Consume().sqrMagnitude,0,"dispose/unregister clears pending motion");
+            set.Invoke(input,new object[]{elig});
+            MouseEvent(mouse,4,10,0);Tick();
+            Near(Consume().y,-2,"eligibility may be re-registered");
+            MouseEvent(mouse,4,10,0);Tick();
+            actions.devices=new InputDevice[]{pad};
+            Near(Consume().sqrMagnitude,0,"scheme/pair change discards pending mouse motion");
+            actions.devices=new InputDevice[]{mouse,keyboard,pad};
+            MouseEvent(mouse,0);Tick();
+            // Real stock keyboard and gamepad composite actions, not manually
+            // simulated GetPickupRotate values.
+            Advance(); InputSystem.QueueStateEvent(keyboard,new KeyboardState(Key.J,Key.K),t);
+            MouseEvent(mouse,0,20,20);Tick();
+            Check(Mathf.Abs(input.GetPickupRotateLeftRight())>.1f&&Mathf.Abs(input.GetPickupRotateUpDown())>.1f,"keyboard composite rotation active");
+            Near(input.GetLookHorizontal(),0,"J suppresses mouse horizontal look");
+            Near(input.GetLookVertical(),0,"K suppresses mouse vertical look");
+            Advance();InputSystem.QueueStateEvent(pad,new GamepadState{rightStick=new Vector2(.8f,.6f)},t);Tick();
+            Check(input.GetLookHorizontal()>.2f,"keyboard rotation preserves unrelated gamepad look");
+            Advance();InputSystem.QueueStateEvent(keyboard,new KeyboardState(),t);
+            Advance();InputSystem.QueueStateEvent(pad,new GamepadState{rightStick=new Vector2(.8f,.6f)}.WithButton(GamepadButton.LeftShoulder),t);Tick();
+            Check(Mathf.Abs(input.GetPickupRotateLeftRight())>.1f&&Mathf.Abs(input.GetPickupRotateUpDown())>.1f,"gamepad modifier composite active");
+            Near(input.GetLookHorizontal(),0,"LeftShoulder + stick suppresses gamepad yaw");
+            Near(input.GetLookVertical(),0,"LeftShoulder + stick suppresses gamepad pitch");
+            MouseEvent(mouse,0,20,20);Tick();
+            Near(input.GetLookHorizontal(),2,"gamepad rotation preserves unrelated mouse yaw");
+            Near(input.GetLookVertical(),2,"gamepad rotation preserves unrelated mouse pitch");
+            Advance();InputSystem.QueueStateEvent(pad,new GamepadState(),t);Tick();
+
+            // Current desktop layout: physical input events partition at each
+            // transition, not according to the final keyboard state.
+            settings.desktopDirectArmControlLayout=true;
+            var otherKeyboard=InputSystem.AddDevice<Keyboard>();
+            void Alt(params Key[] keys)
+            {Advance();InputSystem.QueueStateEvent(keyboard,new KeyboardState(keys),t);}
+            MouseEvent(mouse,4,10,5);Tick();
+            Near(Consume().sqrMagnitude,0,"R6 normal MMB reserved for arm");
+            Near(input.GetLookHorizontal(),0,"R6 reserved arm drag does not yaw camera");
+            Near(input.GetLookVertical(),0,"R6 reserved arm drag does not pitch camera");
+            Alt(Key.LeftAlt);MouseEvent(mouse,4,20,-10);Tick();
+            a=Consume();Near(a.x,2,"R6 LeftAlt pitch sensitivity");Near(a.y,-4,"R6 LeftAlt yaw sensitivity");
+            Alt();MouseEvent(mouse,4,40,10);Tick();
+            Near(Consume().sqrMagnitude,0,"R6 release Alt while middle held stops rotation");
+            Alt(Key.RightAlt);MouseEvent(mouse,4,10,0);Tick();
+            Near(Consume().y,-2,"R6 RightAlt while middle held");
+            Alt(Key.RightAlt,Key.LeftAlt);Alt(Key.LeftAlt);MouseEvent(mouse,4,10,0);Tick();
+            Near(Consume().y,-2,"R6 releasing one Alt retains other");
+            Alt();MouseEvent(mouse,0);Tick();
+            // Entire event sequence in one InputSystem update.
+            MouseEvent(mouse,0,10,2);MouseEvent(mouse,4,20,3);
+            Alt(Key.LeftAlt);MouseEvent(mouse,4,30,-5);
+            Alt();MouseEvent(mouse,4,40,6);MouseEvent(mouse,0,50,8);Tick();
+            Near(Consume().y,-6,"R6 same update only Alt overlap rotates");
+            Near(input.GetLookHorizontal(),6,"R6 same update camera before+after only");
+            Near(input.GetLookVertical(),1,"R6 same update camera pitch before+after only");
+            Near(Consume().sqrMagnitude,0,"R6 consumption once");
+            Alt(Key.LeftAlt);MouseEvent(mouse,0,20,0);Tick();
+            Near(Consume().sqrMagnitude,0,"R6 Alt alone does not rotate");
+            Near(input.GetLookHorizontal(),2,"R6 Alt alone preserves camera");
+            MouseEvent(mouse,4,10,0,120);Tick();
+            Near(Consume().y,-2,"R6 wheel and drag coexist");
+            Check(input.GetPickupManipulateDistance()!=0,"R6 wheel still drives distance");
+            focus=false;MouseEvent(mouse,4,10,0);Tick();
+            Near(Consume().sqrMagnitude,0,"R6 focus loss blocks rotation");
+            Near(input.GetLookHorizontal(),1,"R7 focus loss passes drag to ordinary camera action");
+            focus=true;MouseEvent(mouse,4,10,0);Tick();focus=false;
+            Near(Consume().sqrMagnitude,0,"R6 focus loss before consume discards motion");
+            focus=true;eligible=false;MouseEvent(mouse,4,10,0);Tick();
+            Near(Consume().sqrMagnitude,0,"R6 no eligible pickup does not rotate");
+            Near(input.GetLookHorizontal(),0,"R7 no eligible pickup reserves drag from camera");
+            eligible=true;Alt();Advance();
+            InputSystem.QueueStateEvent(otherKeyboard,new KeyboardState(Key.LeftAlt),t);
+            MouseEvent(mouse,4,10,0);Tick();
+            Near(Consume().sqrMagnitude,0,"R6 unbound keyboard Alt cannot rotate");
+            Alt(Key.LeftAlt,Key.I,Key.K,Key.J);MouseEvent(mouse,4,10,0);Tick();
+            Check(Mathf.Abs(input.GetPickupRotateLeftRight())>.1f,"R6 keyboard J rotation preserved");
+            Alt(Key.LeftAlt,Key.I);MouseEvent(mouse,4,10,0);Tick();
+            Check(Mathf.Abs(input.GetPickupRotateUpDown())>.1f,"R6 keyboard I rotation preserved");
+            Alt(Key.LeftAlt,Key.K);MouseEvent(mouse,4,10,0);Tick();
+            Check(Mathf.Abs(input.GetPickupRotateUpDown())>.1f,"R6 keyboard K rotation preserved");
+            Consume();Alt(Key.LeftAlt);MouseEvent(mouse,4,10,0);Tick();
+            actions["PickupMouseRotateModifier"].Disable();Consume();
+            MouseEvent(mouse,4,10,0);Tick();
+            Near(Consume().sqrMagnitude,0,"R6 disabled Alt mapping cannot rotate");
+            actions["PickupMouseRotateModifier"].Enable();Alt();MouseEvent(mouse,0);Tick();
+            settings.desktopDirectArmControlLayout=false;
+            Alt(Key.LeftAlt);MouseEvent(mouse,4,10,-5);Tick();
+            a=Consume();Near(a.y,-2,"R7 legacy plus Alt retains middle rotation");Near(a.x,1,"R7 legacy plus Alt retains pitch");
+            Near(input.GetLookHorizontal(),0,"R7 legacy plus Alt does not rotate camera");
+            Alt();MouseEvent(mouse,0);Tick();
+            settings.desktopDirectArmControlLayout=true;
+            // The subsequent legacy regression checks continue to cover RMB,
+            // F+RMB, UI, key and gamepad behavior; RMB also run in current mode.
+            // Test the exact production predicate with real scene components.
+            // Headless editor cannot acquire actual GameView focus/cursor lock.
+            var gate=typeof(ClientSimInputActionBased).GetMethod("DesktopPointerInputAllowed",BindingFlags.Static|BindingFlags.NonPublic);
+            var defaultGate=typeof(ClientSimInputActionBased).GetMethod("DefaultDesktopPointerInputAllowed",BindingFlags.Static|BindingFlags.NonPublic);
+            var previousEventSystem=EventSystem.current;
+            var systemObject=new GameObject("ReviewEventSystem",typeof(EventSystem));
+            var system=systemObject.GetComponent<EventSystem>();
+            var selected=new GameObject("ReviewUI",typeof(RectTransform));
+            bool Gate(bool f, CursorLockMode mode)=> (bool)gate.Invoke(null,new object[]{f,mode});
+            try
+            {
+                // EditMode does not automatically run the EventSystem OnEnable lifecycle.
+                typeof(EventSystem).GetMethod("OnEnable",Hidden).Invoke(system,null);
+                EventSystem.current=system;
+                Check(EventSystem.current==system,"real EventSystem current");
+                system.SetSelectedGameObject(null);
+                Check(Gate(true,CursorLockMode.Locked),"focused locked no selection allows desktop");
+                Check(!Gate(false,CursorLockMode.Locked),"unfocused locked blocks desktop");
+                Check(!Gate(true,CursorLockMode.None)&&!Gate(true,CursorLockMode.Confined),"unlocked and confined block desktop");
+                system.SetSelectedGameObject(selected);
+                Check(system.currentSelectedGameObject==selected&&Gate(true,CursorLockMode.Locked),"real selected non-editing object allowed");
+                system.SetSelectedGameObject(null);
+                selected.AddComponent<InputField>();
+                system.SetSelectedGameObject(selected);
+                Check(system.currentSelectedGameObject==selected,"real EventSystem selects InputField");
+                Check(!Gate(true,CursorLockMode.Locked),"production UI lookup blocks selected InputField");
+                bool actual=(bool)defaultGate.Invoke(null,null);
+                Check(!actual&&actual==Gate(Application.isFocused,Cursor.lockState),"default delegate blocks selected InputField with real headless state");
+                system.SetSelectedGameObject(null);
+                Check(Gate(true,CursorLockMode.Locked),"production UI lookup allows after deselect");
+                Check((bool)defaultGate.Invoke(null,null)==Gate(Application.isFocused,Cursor.lockState),
+                    "default delegate after deselect uses actual focus and lock");
+            }
+            finally
+            {
+                system.SetSelectedGameObject(null);
+                UnityEngine.Object.DestroyImmediate(selected);
+                typeof(EventSystem).GetMethod("OnDisable",Hidden).Invoke(system,null);
+                UnityEngine.Object.DestroyImmediate(systemObject);
+                if(previousEventSystem!=null)EventSystem.current=previousEventSystem;
+            }
+            // Actual input action dispatch for F+RMB overlap and event source.
+            var sub=typeof(ClientSimInputBase).GetMethod("SubscribeDropGesture",Hidden);
+            var gestureType=typeof(ClientSimInputBase).Assembly.GetType("VRC.SDK3.ClientSim.ClientSimDropGesture");
+            var collector=new GestureCollector(gestureType);
+            var handler=Delegate.CreateDelegate(typeof(Action<,,>).MakeGenericType(typeof(bool),typeof(HandType),gestureType),
+                collector,typeof(GestureCollector).GetMethod("Capture").MakeGenericMethod(gestureType));
+            sub.Invoke(input,new object[]{handler});
+            void Right(bool held,double offset=.01){MouseEvent(mouse,held?(ushort)2:(ushort)0,offset:offset);Tick();}
+            void F(bool held,double offset=.01){KeyEvent(held,offset);Tick();}
+            F(false);Right(true);Right(false,1);Near(collector.Charge,0,"RMB alone is drop");
+            F(true);Right(true);Right(false,1);Near(collector.Charge,1,"F before RMB counts only overlap");
+            F(false);Right(true);F(true,1);Right(false,.25);Near(collector.Charge,.25f,"late F ignores prior RMB time");
+            F(false);Right(true);F(true,.3);F(false,.5);Right(false,.7);Near(collector.Charge,.5f,"F-first release retains overlap only");
+            Right(true);F(true,.2);F(false,.3);F(true,.2);Right(false,.4);Near(collector.Charge,.7f,"multiple F overlap intervals");
+            F(false);Right(true);F(true,.4);focus=false;Right(false,.5);Near(collector.Charge,0,"focus-canceled RMB never charges");
+            focus=true;F(false);Right(true);F(true,.3);
+            collector.Charge=-99; collector.Releases=0; collector.Mouse=false;
+            actions["DropRight"].Disable();
+            Check(collector.Releases==1&&collector.Mouse,"disabled action sends exactly one desktop mouse release");
+            Near(collector.Charge,0,"disabled action cancellation does not throw");
+            actions["DropRight"].Enable();MouseEvent(mouse,0);Tick();F(false);
+            Advance();InputSystem.QueueStateEvent(pad,new GamepadState().WithButton(GamepadButton.RightShoulder),t);Tick();
+            Advance();InputSystem.QueueStateEvent(pad,new GamepadState(),t);Tick();
+            Check(!collector.Mouse,"gamepad drop retains legacy timing metadata");
+            // Legacy multicast subscription/removal semantics, including duplicates,
+            // interleaved internal gesture listeners, and dispatch snapshot behavior.
+            string trace="";
+            Action<bool,HandType> legacyA=(v,h)=>trace+="a", b=(v,h)=>trace+="b";
+            input.SubscribeDrop(legacyA+b); input.UnsubscribeDrop(b);
+            input.SendDropEvent(false,HandType.RIGHT); Check(trace=="a","multicast add then single remove");
+            input.UnsubscribeDrop(legacyA); trace="";
+            input.SubscribeDrop(legacyA); input.SubscribeDrop(b); input.UnsubscribeDrop(legacyA+b);
+            input.SendDropEvent(false,HandType.RIGHT); Check(trace=="","single adds then multicast remove");
+            input.SubscribeDrop(legacyA+b); input.SubscribeDrop(legacyA+b); input.UnsubscribeDrop(legacyA+b);
+            input.SendDropEvent(false,HandType.RIGHT); Check(trace=="ab","last matching multicast sequence removed only");
+            input.UnsubscribeDrop(legacyA+b); trace="";
+            Action<bool,HandType> remove=null; remove=(v,h)=>{trace+="r";input.UnsubscribeDrop(b);};
+            input.SubscribeDrop(remove+b); input.SendDropEvent(false,HandType.RIGHT);
+            Check(trace=="rb","dispatch uses snapshot when a listener removes the next");
+            trace=""; input.SendDropEvent(false,HandType.RIGHT); Check(trace=="r","later dispatch reflects removal");
+            input.UnsubscribeDrop(remove);
+            // Quaternion release velocity must take shortest arc, in rad/s.
+            var angular=typeof(ClientSimPlayerHand).GetMethod("CalculateAngularVelocity",BindingFlags.Static|BindingFlags.NonPublic);
+            var vel=(Vector3)angular.Invoke(null,new object[]{Quaternion.Euler(0,1,0),Quaternion.Euler(0,359,0),.02f});
+            Near(vel.y,Mathf.Deg2Rad*2/.02f,"359->1 release shortest angular velocity",.03f);
+            // Build an actual customized input asset without the new action.
+            // Capture warnings instead of depending on the editor's log text
+            // external to the fixture. Current layout fails closed.
+            int missingWarnings=0;
+            Application.LogCallback warningListener=(message,stack,type)=>{
+                if(type==LogType.Warning&&message.StartsWith("ClientSim: PickupMouseRotateModifier action is missing.")) missingWarnings++;
+            };
+            Application.logMessageReceived+=warningListener;
+            try
+            {
+                actions["PickupMouseRotateModifier"].Disable();
+                Alt(Key.LeftAlt);MouseEvent(mouse,4,10,0);Tick();
+                Near(Consume().sqrMagnitude,0,"R7 disabled modifier refuses rotation");
+                Check(missingWarnings==0,"R7 present disabled action does not warn missing");
+                Alt();MouseEvent(mouse,0);Tick();
+                input.Dispose();input=null;actions.Disable();UnityEngine.Object.DestroyImmediate(actions);
+                actions=InputActionAsset.FromJson(File.ReadAllText("Packages/com.vrchat.worlds/Integrations/ClientSim/Runtime/Input/ClientSimInputMapping.inputactions"));
+                actions.RemoveAction("PickupMouseRotateModifier");
+                string customizedJson=actions.ToJson();UnityEngine.Object.DestroyImmediate(actions);
+                actions=InputActionAsset.FromJson(customizedJson);actions.devices=new InputDevice[]{mouse,keyboard,pad};
+                Check(actions.FindAction("PickupMouseRotateModifier")==null,"R7 customized asset truly lacks modifier");
+                settings=FromJson(JsonUtility.ToJson(new ClientSimSettings{desktopDirectArmControlLayout=false}));
+                input=(ClientSimInputActionBased)ctor.Invoke(new object[]{actions,settings,null,new Func<bool>(()=>focus)});
+                set.Invoke(input,new object[]{elig});actions.Enable();
+                MouseEvent(mouse,4,10,0);Tick();
+                Near(Consume().y,-2,"R7 customized asset retains legacy rotation");
+                Check(missingWarnings==0,"R7 migrated legacy asset does not warn");
+                settings.desktopDirectArmControlLayout=true;
+                focus=false;MouseEvent(mouse,4,10,0);Tick();
+                Near(Consume().sqrMagnitude,0,"R7 missing action focus loss refuses rotation");
+                Near(input.GetLookHorizontal(),1,"R7 missing action focus loss passes camera");
+                Check(missingWarnings==0,"R7 focus loss does not warn missing");
+                focus=true;eligible=false;MouseEvent(mouse,4,10,0);Tick();
+                Near(input.GetLookHorizontal(),0,"R7 missing action no pickup reserves drag");
+                Check(missingWarnings==0,"R7 no eligible pickup does not warn missing");
+                eligible=true;Alt(Key.LeftAlt);MouseEvent(mouse,4,10,0);Tick();
+                Near(Consume().sqrMagnitude,0,"R7 missing modifier refuses eligible current rotation");
+                Near(input.GetLookHorizontal(),0,"R7 missing modifier reserves camera");
+                Check(missingWarnings==1,"R7 missing modifier warns on first eligible attempt");
+                MouseEvent(mouse,4,10,0);Tick();Consume();
+                reset.Invoke(input,null);
+                MouseEvent(mouse,4,10,0);Tick();Consume();
+                Check(missingWarnings==1,"R7 repeated drags and gesture reset do not repeat warning");
+                Alt();MouseEvent(mouse,0);Tick();
+            }
+            finally {Application.logMessageReceived-=warningListener;}
+            exit=0;
+        }
+        catch(Exception e){Debug.LogError("PICKUP_R2 FAILED: "+e);}
+        finally
+        {
+            input?.Dispose();actions?.Disable();
+            if(actions!=null)UnityEngine.Object.DestroyImmediate(actions);
+            if(fixture!=null)fixtureType.GetMethod("TearDown").Invoke(fixture,null);
+            Debug.Log("PICKUP_R2 END checks="+checks+" exit="+exit);
+            EditorApplication.Exit(exit);
+        }
+    }
+    private sealed class GestureCollector
+    {
+        private readonly FieldInfo _mouse,_charge;
+        public bool Mouse;
+        public float Charge;
+        public int Releases;
+        public GestureCollector(Type type)
+        {
+            _mouse=type.GetField("IsDesktopMouse",Hidden);
+            _charge=type.GetField("ChargeSeconds",Hidden);
+        }
+        public void Capture<T>(bool pressed,HandType hand,T gesture)
+        {
+            if(pressed||hand!=HandType.RIGHT)return;
+            Releases++;
+            Mouse=(bool)_mouse.GetValue(gesture);
+            Charge=(float)_charge.GetValue(gesture);
+        }
+    }
+}

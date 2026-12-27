@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using UnityEngine;
 using VRC.SDKBase;
 using VRC.Udon.Common;
@@ -14,7 +15,7 @@ namespace VRC.SDK3.ClientSim
         private Action<bool, HandType> _jumpEvent;
         private Action<bool, HandType> _useEvent;
         private Action<bool, HandType> _grabEvent;
-        private Action<bool, HandType> _dropEvent;
+        private readonly List<Delegate> _dropListeners = new();
         private Action<bool, HandType> _toggleMenuEvent;
         
         private Action<bool> _runEvent;
@@ -30,7 +31,7 @@ namespace VRC.SDK3.ClientSim
             _jumpEvent = null;
             _useEvent = null;
             _grabEvent = null;
-            _dropEvent = null;
+            _dropListeners.Clear();
             _toggleMenuEvent = null;
             _inputMethodChangedEvent = null;
             
@@ -77,15 +78,46 @@ namespace VRC.SDK3.ClientSim
         
         public void SubscribeDrop(Action<bool, HandType> handler)
         {
-            _dropEvent += handler;
+            AddDropListener(handler);
         }
 
         public void UnsubscribeDrop(Action<bool, HandType> handler)
         {
-            _dropEvent -= handler;
+            RemoveDropListener(handler);
         }
 
-        
+        private void AddDropListener(Delegate handler)
+        {
+            if (handler != null) _dropListeners.AddRange(handler.GetInvocationList());
+        }
+
+        private void RemoveDropListener(Delegate handler)
+        {
+            if (handler == null) return;
+            var sequence = handler.GetInvocationList();
+            // As with Delegate.Remove, remove only the last matching contiguous
+            // sequence of invocation entries of the same delegate type. The
+            // internal gesture listeners do not change public multicast semantics.
+            var indices = new List<int>();
+            for (int i = 0; i < _dropListeners.Count; i++)
+                if (_dropListeners[i].GetType() == handler.GetType()) indices.Add(i);
+
+            for (int start = indices.Count - sequence.Length; start >= 0; start--)
+            {
+                bool matches = true;
+                for (int j = 0; j < sequence.Length; j++)
+                    if (!_dropListeners[indices[start + j]].Equals(sequence[j]))
+                    {
+                        matches = false;
+                        break;
+                    }
+                if (!matches) continue;
+                for (int j = sequence.Length - 1; j >= 0; j--)
+                    _dropListeners.RemoveAt(indices[start + j]);
+                return;
+            }
+        }
+
         public void SubscribeToggleMenu(Action<bool, HandType> handler)
         {
             _toggleMenuEvent += handler;
@@ -204,9 +236,30 @@ namespace VRC.SDK3.ClientSim
             _grabEvent?.Invoke(value, handType);
         }
         
+        internal void SubscribeDropGesture(Action<bool, HandType, ClientSimDropGesture> handler)
+        {
+            AddDropListener(handler);
+        }
+
+        internal void UnsubscribeDropGesture(Action<bool, HandType, ClientSimDropGesture> handler)
+        {
+            RemoveDropListener(handler);
+        }
+
         public void SendDropEvent(bool value, HandType handType)
         {
-            _dropEvent?.Invoke(value, handType);
+            SendDropEvent(value, handType, default);
+        }
+
+        internal void SendDropEvent(bool value, HandType handType, ClientSimDropGesture gesture)
+        {
+            // Multicast invocation snapshots listeners before dispatch so
+            // subscribing or removing within a callback affects only later sends.
+            foreach (var listener in _dropListeners.ToArray())
+            {
+                if (listener is Action<bool, HandType> legacy) legacy(value, handType);
+                else ((Action<bool, HandType, ClientSimDropGesture>)listener)(value, handType, gesture);
+            }
         }
         
         public void SendToggleMenuEvent(bool value, HandType handType)
@@ -239,4 +292,21 @@ namespace VRC.SDK3.ClientSim
             _inputMethodChangedEvent?.Invoke(value);
         }
     }
+
+    // Explicit source/charge metadata travels with the drop event; synthetic and
+    // non-mouse inputs retain their existing elapsed-hold calculation.
+    internal readonly struct ClientSimDropGesture
+    {
+        internal readonly bool IsDesktopMouse;
+        internal readonly float ChargeSeconds;
+        internal readonly bool IsPhysicalMouseRelease;
+
+        internal ClientSimDropGesture(float chargeSeconds, bool physicalMouseRelease = false)
+        {
+            IsDesktopMouse = true;
+            ChargeSeconds = chargeSeconds;
+            IsPhysicalMouseRelease = physicalMouseRelease;
+        }
+    }
+
 }

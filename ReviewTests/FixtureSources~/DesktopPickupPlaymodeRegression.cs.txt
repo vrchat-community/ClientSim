@@ -1,0 +1,346 @@
+using System;
+using System.Linq;
+using System.Reflection;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.LowLevel;
+using UnityEngine.EventSystems;
+using UnityEngine.UI;
+using VRC.SDKBase;
+using VRC.SDK3.Components;
+using VRC.SDK3.ClientSim;
+using VRC.Udon.Common;
+
+[InitializeOnLoad]
+public static class DesktopPickupPlaymodeRegression
+{
+    const string Key="ClientSimPickupReview.PlaymodeR2";
+    const string ScenePath="Assets/ClientSimPickupReview.unity";
+    static readonly BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+    static int checks;
+    static double deadline;
+    static bool ran; static bool attemptedStart; static double nextReport; static ClientSimSettings reviewSettings;
+    static DesktopPickupPlaymodeRegression()
+    {
+        if (!SessionState.GetBool(Key,false)) return;
+        PrepareSettings();
+        EditorApplication.playModeStateChanged += OnPlayMode;
+        if (EditorApplication.isPlaying) StartPoll();
+    }
+    static void PrepareSettings()
+    {
+        // This is an in-memory override for the isolated process only.
+        reviewSettings=new ClientSimSettings{
+            enableClientSim=true,displayLogs=true,deleteEditorOnly=false,spawnPlayer=true,
+            setTargetFrameRate=false,stopOnScriptChanges=false,desktopDirectArmControlLayout=false
+        };
+        ClientSimRuntimeLoader.BeginUnityTesting(reviewSettings);
+    }
+    public static void Start()
+    {
+        SessionState.SetBool(Key,true);
+        EditorSceneManager.OpenScene("Assets/ClientSimSmoke.unity",OpenSceneMode.Single);
+        if(GameObject.Find("ReviewPickup")==null){
+            var prop=GameObject.CreatePrimitive(PrimitiveType.Cube);
+            prop.name="ReviewPickup";
+            prop.transform.position=new Vector3(0,1.5f,1);
+            prop.transform.localScale=Vector3.one*0.2f;
+            var rb=prop.AddComponent<Rigidbody>();
+            rb.isKinematic=true;
+            var pickup=prop.AddComponent<VRCPickup>();
+            pickup.allowManipulationWhenEquipped=true;
+            pickup.AutoHold=VRC_Pickup.AutoHoldMode.No;
+            pickup.pickupable=true;
+        }
+        EditorSceneManager.SaveScene(EditorSceneManager.GetActiveScene(),ScenePath);
+        PrepareSettings();
+        EditorApplication.playModeStateChanged += OnPlayMode;
+        EditorApplication.EnterPlaymode();
+    }
+    static void OnPlayMode(PlayModeStateChange state)
+    {
+        if(state==PlayModeStateChange.EnteredPlayMode) StartPoll();
+    }
+    static void StartPoll()
+    {
+        deadline=EditorApplication.timeSinceStartup+45;
+        EditorApplication.update-=Poll;
+        EditorApplication.update+=Poll;
+    }
+    static void Check(bool ok,string name)
+    {
+        if(!ok) throw new Exception(name);
+        Debug.Log("PICKUP_PLAY_R2 PASS: "+name);checks++;
+    }
+    static void Poll()
+    {
+        if(ran)return;
+        if(EditorApplication.timeSinceStartup>deadline){ Finish(1,"timeout waiting: playing="+EditorApplication.isPlaying+" main="+ClientSimMain.HasInstance()+" local="+(Networking.LocalPlayer!=null)+" handCount="+Resources.FindObjectsOfTypeAll<ClientSimPlayerHand>().Where(h=>h.gameObject.scene.IsValid() && h.gameObject.scene.isLoaded).ToArray().Length);return; }
+        if(EditorApplication.isPlaying && !ClientSimMain.HasInstance() && !attemptedStart){attemptedStart=true; PrepareSettings(); try{ ClientSimRuntimeLoader.StartClientSim(reviewSettings); Debug.Log("PICKUP_PLAY_R2 explicitly started ClientSim in isolated scene"); }catch(Exception e){Finish(1,e.ToString());return;} }
+        if(EditorApplication.timeSinceStartup>nextReport){nextReport=EditorApplication.timeSinceStartup+10;Debug.Log("PICKUP_PLAY_R2 waiting main="+ClientSimMain.HasInstance()+" local="+(Networking.LocalPlayer!=null)+" handCount="+Resources.FindObjectsOfTypeAll<ClientSimPlayerHand>().Where(h=>h.gameObject.scene.IsValid() && h.gameObject.scene.isLoaded).ToArray().Length+" test="+ClientSimRuntimeLoader.IsInUnityTest());}
+        if(!EditorApplication.isPlaying || !ClientSimMain.HasInstance() || Networking.LocalPlayer==null) return;
+        var hand=Resources.FindObjectsOfTypeAll<ClientSimPlayerHand>().Where(h=>h.gameObject.scene.IsValid() && h.gameObject.scene.isLoaded).ToArray().FirstOrDefault(
+            h => (HandType)typeof(ClientSimPlayerHand).GetField("handType",Hidden).GetValue(h)==HandType.RIGHT &&
+                  typeof(ClientSimPlayerHand).GetField("_input",Hidden).GetValue(h)!=null);
+        var prop=GameObject.Find("ReviewPickup");
+        if(hand==null||prop==null) return; if(!hand.isActiveAndEnabled){ var startupMenu=Resources.FindObjectsOfTypeAll<ClientSimMenu>().FirstOrDefault(x=>x.gameObject.scene.IsValid()&&x.gameObject.scene.isLoaded); if(startupMenu!=null)startupMenu.WarningAccepted(); var local=hand.GetComponentInParent<ClientSimPlayer>(true); if(local!=null)local.EnablePlayer(prop.transform,0); if(!hand.isActiveAndEnabled){for(var ancestor=hand.transform;ancestor!=null;ancestor=ancestor.parent){if(!ancestor.gameObject.activeSelf){Debug.Log("PICKUP_PLAY_R2 explicit isolated hand ancestor activation: "+ancestor.name);ancestor.gameObject.SetActive(true);}} hand.enabled=true;} if(!hand.isActiveAndEnabled)return; }
+        var helper=prop.GetComponent<ClientSimPickupHelper>();
+        if(helper==null)return;
+        ran=true;
+        try
+        {
+            Check(ClientSimRuntimeLoader.IsInUnityTest(),"test-mode ClientSim scene started");
+            var pickup=prop.GetComponent<VRCPickup>();
+            var input=(ClientSimInputActionBased)typeof(ClientSimPlayerHand).GetField("_input",Hidden).GetValue(hand);
+            var pose=(Transform)typeof(ClientSimPlayerHand).GetField("handTransform",Hidden).GetValue(hand);
+            var provider=(IClientSimTrackingProvider)typeof(ClientSimPlayerHand).GetField("_trackingProvider",Hidden).GetValue(hand);
+            Check(!provider.IsVR(),"actual desktop tracking provider");
+            var player=(PlayerInput)typeof(ClientSimInputActionBased).GetField("_playerInput",Hidden).GetValue(input);
+            Check(player!=null,"actual ClientSim PlayerInput");
+            InputSystem.settings.editorInputBehaviorInPlayMode=InputSettings.EditorInputBehaviorInPlayMode.AllDeviceInputAlwaysGoesToGameView; InputSystem.settings.backgroundBehavior=InputSettings.BackgroundBehavior.IgnoreFocus; var mouse=InputSystem.AddDevice<Mouse>();
+            var keyboard=InputSystem.AddDevice<Keyboard>();
+            var extra=InputSystem.AddDevice<Mouse>();
+            var gamepad=InputSystem.AddDevice<Gamepad>();
+            player.neverAutoSwitchControlSchemes=true;
+            player.SwitchCurrentControlScheme("KeyboardMouse",keyboard,mouse);
+            Check(player.devices.Contains(mouse)&&!player.devices.Contains(extra),"actual paired mouse excludes other mouse");
+            var menu=Resources.FindObjectsOfTypeAll<ClientSimMenu>().FirstOrDefault(x=>x.gameObject.scene.IsValid()&&x.gameObject.scene.isLoaded); if(menu!=null)menu.WarningAccepted(); bool focus=true;
+            var system=EventSystem.current;
+            if(system==null)system=new GameObject("ReviewEventSystem",typeof(EventSystem)).GetComponent<EventSystem>();
+            Check(EventSystem.current==system,"actual PlayMode EventSystem");
+            system.SetSelectedGameObject(null);
+            var fieldObject=new GameObject("ReviewInputField",typeof(RectTransform),typeof(InputField));
+            var gate=typeof(ClientSimInputActionBased).GetMethod("DesktopPointerInputAllowed",BindingFlags.Static|BindingFlags.NonPublic);
+            CursorLockMode modeledLock=CursorLockMode.Locked;
+            bool Gate()=> (bool)gate.Invoke(null,new object[]{focus,modeledLock});
+            // SDK test mode intentionally leaves the cursor unlocked even when
+            // neither UI nor Tab requests mouse release. Observe that constraint
+            // through the real ClientSimBaseInput lifecycle and default gate.
+            var baseInputType=typeof(ClientSimInputActionBased).Assembly.GetType("VRC.SDK3.ClientSim.ClientSimBaseInput",true);
+            var baseInput=Resources.FindObjectsOfTypeAll(baseInputType).OfType<Component>()
+                .First(x=>x.gameObject.scene.IsValid()&&x.gameObject.scene.isLoaded);
+            // The test manually starts the local player, so explicitly dispatch
+            // the existing menu-close and release-key-up callbacks in this isolated
+            // scene before verifying that only UnityTest keeps the cursor unlocked.
+            var menuClose=baseInputType.GetMethod("SetMenuOpen",Hidden);
+            var menuEvent=Activator.CreateInstance(menuClose.GetParameters()[0].ParameterType);
+            menuEvent.GetType().GetField("isMenuOpen").SetValue(menuEvent,false);
+            menuClose.Invoke(baseInput,new[]{menuEvent});
+            baseInputType.GetMethod("InputMouseReleased",Hidden).Invoke(baseInput,new object[]{false});
+            Check(!(bool)baseInputType.GetMethod("IsMouseFree",BindingFlags.Instance|BindingFlags.NonPublic|BindingFlags.Public).Invoke(baseInput,null),
+                "test condition: menu/tab do not request mouse release");
+            baseInputType.GetMethod("InternalLockUpdate",Hidden).Invoke(baseInput,null);
+            var defaultGate=typeof(ClientSimInputActionBased).GetMethod("DefaultDesktopPointerInputAllowed",BindingFlags.Static|BindingFlags.NonPublic);
+            Check(Cursor.lockState==CursorLockMode.None&&Cursor.visible,"SDK UnityTest cursor remains deliberately unlocked");
+            Check(!(bool)defaultGate.Invoke(null,null),"production gate rejects SDK test-mode unlocked cursor");
+            Check(Gate(),"review-only modeled focus/lock allows otherwise eligible selection");
+            // Inject modeled focus/lock in the isolated test only, but keep
+            // the actual production selection lookup on every input event.
+            typeof(ClientSimInputActionBased).GetField("_desktopPointerInputAllowed",Hidden).SetValue(input,new Func<bool>(Gate));
+            typeof(ClientSimPlayerHand).GetField("_desktopMouseReleased",Hidden).SetValue(hand,false);
+            player.actions.Enable(); double t=Time.realtimeSinceStartupAsDouble;
+            void M(ushort buttons,float x=0,float y=0,Mouse device=null,double dt=.01){
+                t+=dt;InputSystem.QueueStateEvent(device??mouse,new MouseState{buttons=buttons,delta=new Vector2(x,y)},t);typeof(InputSystem).GetMethod("Update",BindingFlags.Static|BindingFlags.NonPublic,null,new[]{typeof(InputUpdateType)},null).Invoke(null,new object[]{InputUpdateType.Dynamic});
+            }
+            void K(bool f,double dt=.01){t+=dt;InputSystem.QueueStateEvent(keyboard,f?new KeyboardState(UnityEngine.InputSystem.Key.F):new KeyboardState(),t);typeof(InputSystem).GetMethod("Update",BindingFlags.Static|BindingFlags.NonPublic,null,new[]{typeof(InputUpdateType)},null).Invoke(null,new object[]{InputUpdateType.Dynamic});}
+            void Step()=>typeof(ClientSimPlayerHand).GetMethod("Update",Hidden).Invoke(hand,null);
+            pickup.AutoHold=VRC_Pickup.AutoHoldMode.No;
+            hand.SetHoverPickupable(helper);M(1); Debug.Log("PICKUP_PLAY_R2 mouse="+mouse.leftButton.isPressed+" action="+player.actions["GrabRight"].phase+" enabled="+player.actions["GrabRight"].enabled+" controls="+player.actions["GrabRight"].controls.Count);
+            Check(hand.IsHolding()&&helper.IsHeld(),"actual LMB action grabs object");
+            pickup.allowManipulationWhenEquipped=true; typeof(ClientSimPlayerHand).GetField("_desktopMouseReleased",Hidden).SetValue(hand,false); var before=pose.rotation; Debug.Log("PICKUP_PLAY_R2 eligible="+typeof(ClientSimPlayerHand).GetMethod("CanRotateDesktopPickupWithMouse",Hidden).Invoke(hand,null)+" active="+hand.isActiveAndEnabled+" holding="+hand.IsHolding()+" released="+typeof(ClientSimPlayerHand).GetField("_desktopMouseReleased",Hidden).GetValue(hand)+" allowed="+helper.AllowManipulation()+" mmbBound="+player.actions["PickupMouseRotateButton"].controls.Count);
+            M(5,20,10); Debug.Log("PICKUP_PLAY_R2 look="+input.GetLookHorizontal()+" mmb="+mouse.middleButton.isPressed+" pending="+typeof(ClientSimInputActionBased).GetField("_pickupMouseDegrees",Hidden).GetValue(input)); Check(Mathf.Abs(input.GetLookHorizontal())<.01f,"MMB object drag suppresses mouse camera only");
+            Step(); Check(Quaternion.Angle(before,pose.rotation)>1,"actual hand rotates on MMB drag");
+            Check(Quaternion.Angle(pose.rotation,prop.transform.rotation)<.01f,"actual held pickup follows angle");
+            before=pose.rotation;Step();Check(Quaternion.Angle(before,pose.rotation)<.01f,"no repeated mouse delta");
+            M(1);M(5,100,100,extra);Step();Check(Quaternion.Angle(before,pose.rotation)<.01f,"unpaired mouse ignored by actual PlayerInput");
+            system.SetSelectedGameObject(fieldObject);
+            Check(system.currentSelectedGameObject==fieldObject&&!Gate(),"actual PlayMode selection blocks production UI gate");
+            M(5,40,20);Step();Check(Quaternion.Angle(before,pose.rotation)<.01f,"selected InputField blocks actual pickup manipulation");
+            system.SetSelectedGameObject(null);
+            Check(Gate(),"actual deselection re-enables production UI gate");
+            M(5,20,10);Step();Check(Quaternion.Angle(before,pose.rotation)>1,"deselect restores actual MMB manipulation");
+            before=pose.rotation;
+            focus=false;M(5,40,20);Step();Check(Quaternion.Angle(before,pose.rotation)<.01f,"injected focus loss blocks manipulation");
+            focus=true;M(1);M(0);Check(!hand.IsHolding(),"actual LMB release drops non-autohold");
+            // Actual nonkinematic Rigidbody, no gravity or drag. Flush only the
+            // deferred grab joint in this synchronous test before stepping physics.
+            pickup.AutoHold=VRC_Pickup.AutoHoldMode.Yes;
+            var rb=prop.GetComponent<Rigidbody>();rb.isKinematic=false;rb.useGravity=false;rb.drag=0;rb.mass=1;
+            pickup.ThrowVelocityBoostScale=1;
+            Physics.simulationMode=SimulationMode.Script;
+            float Throw(bool modifier,double overlap){
+                rb.velocity=Vector3.zero;rb.angularVelocity=Vector3.zero;
+                hand.SetHoverPickupable(helper);M(1); Debug.Log("PICKUP_PLAY_R2 mouse="+mouse.leftButton.isPressed+" action="+player.actions["GrabRight"].phase+" enabled="+player.actions["GrabRight"].enabled+" controls="+player.actions["GrabRight"].controls.Count);M(0);
+                Check(hand.IsHolding(),"actual AutoHold remains after LMB release");
+                Step();
+                K(modifier);M(2); Debug.Log("PICKUP_PLAY_R2 charge before release: F="+keyboard.fKey.isPressed+" action="+player.actions["PickupThrowModifier"].IsPressed()+" RMB="+mouse.rightButton.isPressed+" scale="+helper.GetThrowVelocityBoostScale()); M(0,dt:overlap);
+                Check(!hand.IsHolding(),"actual RMB action drops object");
+                foreach(var joint in pose.GetComponents<FixedJoint>())UnityEngine.Object.DestroyImmediate(joint);
+                Physics.Simulate(.02f);float value=rb.velocity.magnitude;K(false);
+                return value;
+            }
+            var plain=Throw(false,.5);var boosted=Throw(true,.5);
+            Check(plain<.01f,"nonkinematic plain RMB velocity near zero: "+plain);
+            Check(Mathf.Abs(boosted-5)<.05f,"nonkinematic F+RMB applies actual force: "+boosted);
+            // Queue held MMB motion followed by release in the SAME Dynamic update.
+            // The OnDrop observer must see the final rotation, even before any
+            // physics step (and before the hand resets its transform).
+            var observer=prop.AddComponent<DesktopPickupDropObserver>();
+            void QueueMouse(ushort buttons,float x=0,float y=0)
+            {t+=.01;InputSystem.QueueStateEvent(mouse,new MouseState{buttons=buttons,delta=new Vector2(x,y)},t);}
+            void Tick()=>typeof(InputSystem).GetMethod("Update",BindingFlags.Static|BindingFlags.NonPublic,null,
+                new[]{typeof(InputUpdateType)},null).Invoke(null,new object[]{InputUpdateType.Dynamic});
+            void PendingRelease(bool autoHold,bool cancellation,bool manipulation=true)
+            {
+                pickup.AutoHold=autoHold?VRC_Pickup.AutoHoldMode.Yes:VRC_Pickup.AutoHoldMode.No;
+                pickup.allowManipulationWhenEquipped=manipulation;
+                rb.velocity=Vector3.zero;rb.angularVelocity=Vector3.zero;
+                hand.SetHoverPickupable(helper); M(1);
+                if(autoHold){M(0);M(2);}
+                var initial=rb.rotation; var count=observer.Drops;
+                QueueMouse(autoHold?(ushort)6:(ushort)5,20,10);
+                QueueMouse(4);
+                // Lose focus only AFTER the preceding held event has been partitioned.
+                int events=0;
+                Action<InputEventPtr,InputDevice> cancelAfterMotion=(evt,device)=>
+                {
+                    if(device==mouse&&++events==1)focus=false;
+                };
+                if(cancellation)InputSystem.onEvent+=cancelAfterMotion;
+                try{Tick();}finally{if(cancellation)InputSystem.onEvent-=cancelAfterMotion;focus=true;}
+                Check(!hand.IsHolding()&&observer.Drops==count+1,"actual same-update drop observed once");
+                float expected=(!cancellation&&manipulation)?Mathf.Sqrt(20):0;
+                Check(Mathf.Abs(Quaternion.Angle(initial,rb.rotation)-expected)<.05f,"final Rigidbody rotation before step: "+Quaternion.Angle(initial,rb.rotation));
+                Check(Quaternion.Angle(observer.BodyRotation,rb.rotation)<.05f&&Quaternion.Angle(observer.TransformRotation,rb.rotation)<.05f,
+                    "OnDrop observes final Rigidbody and Transform angle");
+                foreach(var joint in pose.GetComponents<FixedJoint>())UnityEngine.Object.DestroyImmediate(joint);
+                M(0);
+            }
+            PendingRelease(true,false);
+            PendingRelease(false,false);
+            PendingRelease(true,true);
+            PendingRelease(false,true);
+            PendingRelease(true,false,false);
+            pickup.allowManipulationWhenEquipped=true;
+            // Kinematic objects follow the hand Transform before Physics.Simulate.
+            // A second/final same-update drag must not rebase on an older body pose.
+            rb.isKinematic=true;
+            Physics.autoSyncTransforms=false;
+            void KinematicPendingRelease(bool autoHold)
+            {
+                pickup.AutoHold=autoHold?VRC_Pickup.AutoHoldMode.Yes:VRC_Pickup.AutoHoldMode.No;
+                hand.SetHoverPickupable(helper); M(1);
+                if(autoHold){M(0);M(2);}
+                Physics.SyncTransforms(); // establish initial physical pose only
+                Quaternion initial=pose.rotation;
+                int count=observer.Drops;
+                M(autoHold?(ushort)6:(ushort)5,20,10);Step();
+                M(autoHold?(ushort)6:(ushort)5,30,-15);Step();
+                // Deliberately update hand position without synchronizing physics.
+                pose.position+=new Vector3(.013f,.007f,-.011f);
+                hand.UpdatePosition();
+                Quaternion cumulative=pose.rotation;
+                Vector3 expectedPosition=pose.position;
+                Check(Quaternion.Angle(initial,cumulative)>5&&Quaternion.Angle(prop.transform.rotation,cumulative)<.05f,
+                    "kinematic Transform follows accumulated prior steps");
+                float priorAngleLag=Quaternion.Angle(rb.rotation,cumulative);
+                float priorPositionLag=Vector3.Distance(rb.position,expectedPosition);
+                Check(priorAngleLag>1f&&priorPositionLag>.001f,
+                    "kinematic regression precondition: genuinely stale body, degrees="+priorAngleLag+" position="+priorPositionLag);
+                Vector3 axis=hand.transform.rotation*Quaternion.Euler(180,35,90)*new Vector3(-2,-4,0);
+                Quaternion expectedRotation=Quaternion.AngleAxis(Mathf.Sqrt(20),axis)*cumulative;
+                QueueMouse(autoHold?(ushort)6:(ushort)5,20,10);
+                QueueMouse(4);
+                Tick();
+                Check(!hand.IsHolding()&&observer.Drops==count+1,"kinematic same-update physical drop observed once");
+                Check(Quaternion.Angle(rb.rotation,expectedRotation)<.05f&&Quaternion.Angle(prop.transform.rotation,expectedRotation)<.05f,
+                    "kinematic final cumulative rotation retained: body error="+Quaternion.Angle(rb.rotation,expectedRotation));
+                Check(Vector3.Distance(rb.position,expectedPosition)<.0001f&&Vector3.Distance(prop.transform.position,expectedPosition)<.0001f,
+                    "kinematic final body and Transform positions match latest hand");
+                Check(Quaternion.Angle(observer.BodyRotation,expectedRotation)<.05f&&Quaternion.Angle(observer.TransformRotation,expectedRotation)<.05f
+                    &&Vector3.Distance(observer.BodyPosition,expectedPosition)<.0001f&&Vector3.Distance(observer.TransformPosition,expectedPosition)<.0001f,
+                    "kinematic OnDrop observes cumulative rotation and position before step");
+                foreach(var joint in pose.GetComponents<FixedJoint>())UnityEngine.Object.DestroyImmediate(joint);
+                M(0);
+            }
+            KinematicPendingRelease(true);
+            KinematicPendingRelease(false);
+            // Latest layout through actual PlayerInput and PlayerHand.
+            reviewSettings.desktopDirectArmControlLayout=true;
+            pickup.AutoHold=VRC_Pickup.AutoHoldMode.No;
+            hand.SetHoverPickupable(helper); M(1);
+            Check(hand.IsHolding(),"R6 actual LMB grab");
+            Quaternion currentBefore=pose.rotation;
+            M(5,30,10);Step();
+            Check(Quaternion.Angle(currentBefore,pose.rotation)<.01f,"R6 plain MMB leaves pickup unchanged");
+            Check(Mathf.Abs(input.GetLookHorizontal())<.01f,"R6 plain MMB reserved from camera");
+            void AltKeys(params UnityEngine.InputSystem.Key[] keys)
+            {
+                t+=.01;InputSystem.QueueStateEvent(keyboard,new KeyboardState(keys),t);Tick();
+            }
+            AltKeys(UnityEngine.InputSystem.Key.LeftAlt);
+            M(5,30,10);Step();
+            Check(Quaternion.Angle(currentBefore,pose.rotation)>1,"R6 actual LeftAlt MMB rotates pickup");
+            currentBefore=pose.rotation; AltKeys();
+            M(5,30,10);Step();
+            Check(Quaternion.Angle(currentBefore,pose.rotation)<.01f,"R6 physical Alt release stops rotation");
+            AltKeys(UnityEngine.InputSystem.Key.RightAlt);
+            M(5,30,10);Step();
+            Check(Quaternion.Angle(currentBefore,pose.rotation)>1,"R6 actual RightAlt MMB rotates pickup");
+            currentBefore=pose.rotation;
+            system.SetSelectedGameObject(fieldObject);
+            Check(system.currentSelectedGameObject==fieldObject&&!Gate(),"R7 current layout actual InputField selected");
+            M(5,30,10);Step();
+            Check(Quaternion.Angle(currentBefore,pose.rotation)<.01f,"R7 current layout selected InputField blocks rotation");
+            Check(Mathf.Abs(input.GetLookHorizontal()-3)<.01f,"R7 current layout selected InputField leaves camera action available");
+            system.SetSelectedGameObject(null);
+            M(5,30,10);Step();
+            Check(Quaternion.Angle(currentBefore,pose.rotation)>1,"R7 current layout deselection restores rotation");
+            currentBefore=pose.rotation;AltKeys(UnityEngine.InputSystem.Key.RightAlt,UnityEngine.InputSystem.Key.Tab);
+            Check((bool)baseInputType.GetMethod("IsMouseFree",BindingFlags.Instance|BindingFlags.NonPublic|BindingFlags.Public).Invoke(baseInput,null),
+                "R7 real Tab action requests free cursor");
+            modeledLock=CursorLockMode.None;
+            M(5,30,10);Step();
+            Check(Quaternion.Angle(currentBefore,pose.rotation)<.01f,"R7 current layout Tab release blocks rotation");
+            Check(Mathf.Abs(input.GetLookHorizontal()-3)<.01f,"R7 modeled unlocked camera action remains available");
+            AltKeys(UnityEngine.InputSystem.Key.RightAlt);
+            Check(!(bool)baseInputType.GetMethod("IsMouseFree",BindingFlags.Instance|BindingFlags.NonPublic|BindingFlags.Public).Invoke(baseInput,null),
+                "R7 real Tab release ends free cursor request");
+            modeledLock=CursorLockMode.Locked;M(5,30,10);Step();
+            Check(Quaternion.Angle(currentBefore,pose.rotation)>1,"R7 current layout Tab release restores rotation");
+            currentBefore=pose.rotation;AltKeys();
+            var extraKeyboard=InputSystem.AddDevice<Keyboard>();
+            Check(!player.devices.Contains(extraKeyboard),"R7 extra keyboard unpaired");
+            t+=.01;InputSystem.QueueStateEvent(extraKeyboard,new KeyboardState(UnityEngine.InputSystem.Key.LeftAlt),t);Tick();
+            M(5,30,10);Step();
+            Check(Quaternion.Angle(currentBefore,pose.rotation)<.01f,"R7 actual unpaired keyboard Alt cannot rotate");
+            reviewSettings.desktopDirectArmControlLayout=false;AltKeys(UnityEngine.InputSystem.Key.LeftAlt);
+            M(5,30,10);Step();
+            Check(Quaternion.Angle(currentBefore,pose.rotation)>1,"R7 actual legacy Alt remains compatible");
+            reviewSettings.desktopDirectArmControlLayout=true;
+            AltKeys(); M(1);M(0);
+            Check(!hand.IsHolding(),"R6 actual LMB release still drops");
+            player.SwitchCurrentControlScheme("Gamepad",gamepad);
+            Check(player.devices.Contains(gamepad)&&!player.devices.Contains(mouse),"actual PlayerInput changes schemes");
+            t+=.01;InputSystem.QueueStateEvent(gamepad,new GamepadState{rightStick=new Vector2(.8f,0)},t);typeof(InputSystem).GetMethod("Update",BindingFlags.Static|BindingFlags.NonPublic,null,new[]{typeof(InputUpdateType)},null).Invoke(null,new object[]{InputUpdateType.Dynamic});
+            Check(input.GetLookHorizontal()>.3f,"actual gamepad look remains active");
+            Finish(0,"complete");
+
+        }
+        catch(Exception e)
+        {
+            Finish(1,e.ToString());
+        }
+    }
+    static void Finish(int exit,string detail)
+    {
+        ran=true;
+        EditorApplication.update-=Poll;
+        EditorApplication.playModeStateChanged-=OnPlayMode;
+        SessionState.SetBool(Key,false);
+        Debug.Log((exit==0?"PICKUP_PLAY_R2 END ":"PICKUP_PLAY_R2 FAILED ")+checks+" exit="+exit+" "+detail);
+        EditorApplication.Exit(exit);
+    }
+}
